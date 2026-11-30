@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "blender_ue5_interaction"
-version = "0.2.6"
+version = "0.2.7"
 name = "Blender UE5 Interaction"
 tagline = "UE style viewport shortcuts and navigation, safely opt-in"
 maintainer = "Chiken_Monster <1130319586@qq.com>"

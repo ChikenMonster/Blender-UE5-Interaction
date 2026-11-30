@@ -15,7 +15,7 @@ import bpy
 
 from . import diagnostics, keymaps, navigation, operators, preferences, ui
 
-__version__ = "0.2.6"
+__version__ = "0.2.7"
 
 MIN_BLENDER_VERSION = (5, 2, 0)
 

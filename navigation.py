@@ -25,13 +25,15 @@ from mathutils import Quaternion, Vector
 
 OWN_PREFIX = "uei."
 
-MIN_DT = 1.0 / 240.0
 MAX_DT = 0.1
 # 120 Hz timer: movement stays smooth on high refresh displays (60 Hz felt stepped).
 TIMER_INTERVAL = 1.0 / 120.0
-SPEED_MULT_MIN = 1.0
+SPEED_MULT_MIN = 0.05
 SPEED_MULT_MAX = 20.0
-SPEED_WHEEL_STEP = 1.15
+SPEED_WHEEL_STEP = 0.10
+DEFAULT_LOOK_SENSITIVITY = 0.20
+FLY_DAMPING = 10.0  # UE Level Viewport camera movement damping, per second.
+FLY_STOP_SPEED = 0.001
 BOOST_FACTOR = 4.0
 PITCH_LIMIT = math.radians(89.0)
 
@@ -108,8 +110,8 @@ def dolly(rv3d, dx, dy=0.0, strength=0.004):
         pass
 
 
-def look(rv3d, dx, dy, deg_per_px=0.25, invert_y=False):
-    """FPS style look: yaw around world Z, pitch clamped, no roll."""
+def look(rv3d, dx, dy, deg_per_px=DEFAULT_LOOK_SENSITIVITY, invert_y=False):
+    """Rotate about the perspective viewport's eye with pitch clamped."""
     if not dx and not dy:
         return
     forward = view_forward(rv3d)
@@ -125,6 +127,8 @@ def look(rv3d, dx, dy, deg_per_px=0.25, invert_y=False):
     cos_p = math.cos(pitch)
     direction = Vector((cos_p * math.cos(yaw), cos_p * math.sin(yaw), math.sin(pitch)))
     rv3d.view_rotation = direction.to_track_quat('-Z', 'Y')
+    # Blender stores the pivot. Move it with the heading to keep the eye fixed.
+    rv3d.view_location = rv3d.view_location + (view_forward(rv3d) - forward) * rv3d.view_distance
     try:
         rv3d.update()
     except (AttributeError, RuntimeError):
@@ -132,7 +136,7 @@ def look(rv3d, dx, dy, deg_per_px=0.25, invert_y=False):
 
 
 def fly_velocity(rv3d, keys, speed=1.0, boost=False, normalize=False):
-    """World space velocity vector for the currently held flight keys.
+    """Target world space velocity for the currently held flight keys.
 
     ``Q``/``E`` move along world -Z/+Z (down/up) in every mode. ``normalize`` is
     only used by the Edit Mesh session so that combining keys (e.g. W+Q) keeps a
@@ -175,6 +179,20 @@ def move_view(rv3d, velocity, dt):
         rv3d.update()
     except (AttributeError, RuntimeError):
         pass
+
+
+def step_fly(rv3d, velocity, target, dt):
+    """Accelerate toward the target and integrate travel across this timer step."""
+    if dt <= 0.0:
+        return velocity
+    weight = -math.expm1(-FLY_DAMPING * dt)
+    difference = target - velocity
+    mean_velocity = target - difference * (weight / (FLY_DAMPING * dt))
+    move_view(rv3d, mean_velocity, dt)
+    velocity = velocity + difference * weight
+    if not target.length_squared and velocity.length_squared < FLY_STOP_SPEED ** 2:
+        velocity.zero()
+    return velocity
 
 
 # ---------------------------------------------------------------------------
@@ -470,7 +488,7 @@ class _RMBFlyMixin:
     keymap item).
     """
 
-    bl_options = {'INTERNAL'}
+    bl_options = {'INTERNAL', 'BLOCKING', 'GRAB_CURSOR'}
 
     # -- helpers -----------------------------------------------------------
     def _setup_state(self, context, event):
@@ -478,17 +496,20 @@ class _RMBFlyMixin:
 
         prefs = preferences.get(context)
         self._keys = set()
-        self._start_x = event.mouse_region_x
-        self._start_y = event.mouse_region_y
+        self._velocity = Vector((0.0, 0.0, 0.0))
+        self._start_x = event.mouse_x
+        self._start_y = event.mouse_y
         self._last_x = self._start_x
         self._last_y = self._start_y
         self._started_at = time.monotonic()
         self._last_tick = self._started_at
         self._looking = False
-        self._dragged = False
+        self._navigated = False
         self._speed_mult = float(getattr(prefs, 'fly_speed_multiplier', 1.0)) if prefs else 1.0
         self._base_speed = float(getattr(prefs, 'fly_base_speed', 5.0)) if prefs else 5.0
-        self._look_sens = float(getattr(prefs, 'look_sensitivity', 0.25)) if prefs else 0.25
+        self._look_sens = (
+            float(prefs.look_sensitivity) if prefs else DEFAULT_LOOK_SENSITIVITY
+        )
         self._invert_y = bool(getattr(prefs, 'invert_look_y', False)) if prefs else False
         self._threshold = int(getattr(prefs, 'drag_threshold_px', 5)) if prefs else 5
         self._click_ms = int(getattr(prefs, 'click_timeout_ms', 250)) if prefs else 250
@@ -564,28 +585,26 @@ class _RMBFlyMixin:
             now = time.monotonic()
             dt = max(0.0, min(MAX_DT, now - self._last_tick))
             self._last_tick = now
-            if self._keys:
-                velocity = fly_velocity(self._rv3d, self._keys,
-                                        self._base_speed * self._speed_mult,
-                                        normalize=self._edit_mesh_session)
-                move_view(self._rv3d, velocity, dt)
+            if self._keys or self._velocity.length_squared:
+                target = fly_velocity(self._rv3d, self._keys,
+                                      self._base_speed * self._speed_mult,
+                                      normalize=self._edit_mesh_session)
+                self._velocity = step_fly(self._rv3d, self._velocity, target, dt)
                 self._tag_redraw()
             return {'RUNNING_MODAL'}
 
         if etype in ('MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'):
-            try:
-                x, y = event.mouse_region_x, event.mouse_region_y
-            except AttributeError:
-                return {'RUNNING_MODAL'}
+            x, y = event.mouse_x, event.mouse_y
             dx = x - self._last_x
             dy = y - self._last_y
             self._last_x = x
             self._last_y = y
             if not self._looking:
-                moved = max(abs(x - self._start_x), abs(y - self._start_y))
-                if moved >= self._threshold:
+                dx, dy = x - self._start_x, y - self._start_y
+                moved = max(abs(dx), abs(dy))
+                if moved and (self._navigated or moved >= self._threshold):
                     self._looking = True
-                    self._dragged = True
+                    self._navigated = True
                     self._set_cursor_hidden(context, True)
                     self._set_status(context, self._speed_text())
             if self._looking and (dx or dy):
@@ -597,11 +616,7 @@ class _RMBFlyMixin:
         if etype == 'RIGHTMOUSE':
             if event.value == 'RELEASE':
                 elapsed = (time.monotonic() - self._started_at) * 1000.0
-                quick_click = (
-                    not self._dragged
-                    and not self._keys
-                    and elapsed <= self._click_ms
-                )
+                quick_click = not self._navigated and elapsed <= self._click_ms
                 self.speed_mult = round(float(self._speed_mult), 3)
                 self._end_reason = 'quick_click' if quick_click else 'rmb_release'
                 self._end(context)
@@ -613,10 +628,9 @@ class _RMBFlyMixin:
         if etype in ('WHEELUPMOUSE', 'WHEELDOWNMOUSE'):
             # Wheel speed works in BOTH modes and writes the same
             # ``fly_speed_multiplier`` preference, so the speed is shared.
-            if etype == 'WHEELUPMOUSE':
-                self._apply_speed(context, SPEED_WHEEL_STEP)
-            else:
-                self._apply_speed(context, 1.0 / SPEED_WHEEL_STEP)
+            self._navigated = True
+            step = SPEED_WHEEL_STEP if etype == 'WHEELUPMOUSE' else -SPEED_WHEEL_STEP
+            self._apply_speed(context, 1.0 + step)
             return {'RUNNING_MODAL'}
 
         if etype in _FLY_KEYS:
@@ -625,6 +639,7 @@ class _RMBFlyMixin:
                 # (Q/E are allowed here since 0.2.6: world -Z/+Z vertical flight.)
                 return {'RUNNING_MODAL'}
             if event.value == 'PRESS':
+                self._navigated = True
                 self._keys.add(etype)
                 self.keys_used.add(etype)
                 self._set_status(context, self._speed_text())

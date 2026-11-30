@@ -10,6 +10,8 @@ quaternion or an infinite loop.  Changing any switch triggers
 import bpy
 from bpy.props import BoolProperty, FloatProperty, IntProperty
 
+from .navigation import DEFAULT_LOOK_SENSITIVITY, SPEED_MULT_MAX, SPEED_MULT_MIN
+
 
 def _refresh_keymaps(self, context):
     """Idempotent keymap re-sync; never let a failure break the UI."""
@@ -95,7 +97,7 @@ class UEI_AddonPreferences(bpy.types.AddonPreferences):
     # --- Tuning ----------------------------------------------------------
     fly_base_speed: FloatProperty(
         name="Fly base speed",
-        description="World units per second at 1.0x speed multiplier",
+        description="Cruising speed in world units per second at 1.0x multiplier",
         default=5.0,
         min=0.05,
         max=100.0,
@@ -103,16 +105,16 @@ class UEI_AddonPreferences(bpy.types.AddonPreferences):
     )
     fly_speed_multiplier: FloatProperty(
         name="Fly speed multiplier",
-        description="Runtime multiplier changed by RMB + mouse wheel (1.0x to 20.0x)",
+        description="Runtime multiplier changed by RMB + mouse wheel (0.05x to 20.0x)",
         default=1.0,
-        min=1.0,
-        max=20.0,
+        min=SPEED_MULT_MIN,
+        max=SPEED_MULT_MAX,
         subtype='UNSIGNED',
     )
     look_sensitivity: FloatProperty(
         name="Look sensitivity",
         description="Degrees of rotation per mouse pixel while holding RMB",
-        default=0.25,
+        default=DEFAULT_LOOK_SENSITIVITY,
         min=0.01,
         max=3.0,
         subtype='UNSIGNED',
